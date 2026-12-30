@@ -79,17 +79,17 @@ Open [http://localhost:3000](http://localhost:3000).
 ### Run as desktop app (dev mode)
 
 ```bash
-pnpm build && pnpm electron:prepare && npx electron .
+STANDALONE=true pnpm build && pnpm electron:prepare && npx electron .
 ```
 
 ### Build desktop app for distribution
 
 ```bash
 # macOS
-pnpm electron:build:mac
+STANDALONE=true pnpm electron:build:mac
 
-# Windows
-pnpm electron:build:win
+# Windows (PowerShell)
+$env:STANDALONE="true"; pnpm electron:build:win
 ```
 
 Output goes to `dist-electron/`.
