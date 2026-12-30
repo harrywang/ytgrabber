@@ -1,1 +1,4 @@
 approveBuilds: sharp,unrs-resolver,electron,electron-winstaller
+
+patchedDependencies:
+  ytgrab@0.4.0: patches/ytgrab@0.4.0.patch

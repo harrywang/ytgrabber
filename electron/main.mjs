@@ -10,6 +10,20 @@ const SERVER_DIR = isPacked
   ? path.join(process.resourcesPath, 'app.asar.unpacked', 'electron', 'server')
   : path.join(import.meta.dirname, 'server')
 
+// Packaged builds get the binary from electron/after-pack.mjs; dev runs use the
+// one in node_modules, since the standalone server prunes @ffmpeg-installer.
+const FFMPEG_BINARY = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+const FFMPEG_PATH = isPacked
+  ? path.join(process.resourcesPath, 'ffmpeg', FFMPEG_BINARY)
+  : path.join(
+      import.meta.dirname,
+      '..',
+      'node_modules',
+      '@ffmpeg-installer',
+      `${process.platform}-${process.arch}`,
+      FFMPEG_BINARY
+    )
+
 const PREFERRED_PORT = 13750
 
 let serverProcess = null
@@ -63,6 +77,7 @@ async function startServer() {
       PORT: String(activePort),
       HOSTNAME: '127.0.0.1',
       NODE_ENV: 'production',
+      ...(FFMPEG_PATH && existsSync(FFMPEG_PATH) ? { FFMPEG_PATH } : {}),
     },
   })
 

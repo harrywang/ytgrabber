@@ -24,7 +24,17 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
-import { Download, Loader2, RotateCcw, FolderOpen, FileVideo, FileText, File, Check } from "lucide-react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Download, Loader2, RotateCcw, FolderOpen, FileVideo, FileText, FileType2, File, Check, Lock, AlertTriangle } from "lucide-react";
 
 interface VideoInfo {
   id: string;
@@ -42,7 +52,7 @@ interface VideoInfo {
 interface DownloadedFile {
   name: string;
   size: number;
-  type: "video" | "subtitle" | "other";
+  type: "video" | "subtitle" | "transcript" | "other";
 }
 
 interface DownloadResult {
@@ -50,11 +60,34 @@ interface DownloadResult {
   files: DownloadedFile[];
 }
 
+/** Per-download overrides, so a dialog choice isn't lost to async state updates. */
+interface DownloadOverrides {
+  transcribe?: boolean;
+  writeSubtitles?: boolean;
+  subtitleLangs?: string;
+}
+
+interface KeyStatus {
+  hasKey: boolean;
+  maskedKey: string | null;
+  source: "file" | "env" | "none";
+  configPath: string;
+}
+
 const fileTypeIcon = {
   video: FileVideo,
   subtitle: FileText,
+  transcript: FileType2,
   other: File,
 };
+
+/** OpenAI's published rate for gpt-transcribe, in USD per minute of audio. */
+const TRANSCRIBE_USD_PER_MINUTE = 0.0045;
+
+function formatCost(usd: number): string {
+  if (usd <= 0) return "unknown";
+  return usd < 0.01 ? "under $0.01" : `$${usd.toFixed(2)}`;
+}
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -176,6 +209,8 @@ export default function Home() {
   const [isLoadingInfo, setIsLoadingInfo] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Shown beside the Download button; `error` sits by the URL box, off-screen by then.
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [format, setFormat] = useState("best");
   const [downloadSubs, setDownloadSubs] = useState(false);
   const [subLang, setSubLang] = useState("en");
@@ -184,11 +219,119 @@ export default function Home() {
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [downloadStatus, setDownloadStatus] = useState("");
   const [completedDownload, setCompletedDownload] = useState<DownloadResult | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
+
+  const [transcribe, setTranscribe] = useState(false);
+  const [keyStatus, setKeyStatus] = useState<KeyStatus | null>(null);
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [editingKey, setEditingKey] = useState(false);
+  const [savingKey, setSavingKey] = useState(false);
+  const [keyError, setKeyError] = useState<string | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    if (isDeployed !== false) return;
+    fetch("/api/settings")
+      .then((res) => res.json())
+      .then((data: KeyStatus) => setKeyStatus(data))
+      .catch(() => setKeyStatus(null));
+  }, [isDeployed]);
+
+  const saveApiKey = async () => {
+    const key = apiKeyInput.trim();
+    if (!key) return;
+    setSavingKey(true);
+    setKeyError(null);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ openaiApiKey: key }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to save API key");
+      setKeyStatus((prev) => ({
+        hasKey: true,
+        maskedKey: data.maskedKey,
+        source: "file",
+        configPath: prev?.configPath || "",
+      }));
+      setApiKeyInput("");
+      setEditingKey(false);
+    } catch (err: unknown) {
+      setKeyError(err instanceof Error ? err.message : "Failed to save API key");
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const removeApiKey = async () => {
+    setKeyError(null);
+    try {
+      await fetch("/api/settings", { method: "DELETE" });
+      setKeyStatus((prev) => ({
+        hasKey: false,
+        maskedKey: null,
+        source: "none",
+        configPath: prev?.configPath || "",
+      }));
+      setEditingKey(true);
+    } catch {
+      setKeyError("Failed to remove API key");
+    }
+  };
+
+  const estimatedCost = videoInfo?.duration
+    ? (videoInfo.duration / 60) * TRANSCRIBE_USD_PER_MINUTE
+    : 0;
+
+  const needsApiKey = transcribe && !keyStatus?.hasKey;
+
+  const manualSubs = videoInfo?.subtitles ?? [];
+  const autoCaptions = videoInfo?.automatic_captions ?? [];
+  const hasExistingCaptions = manualSubs.length > 0 || autoCaptions.length > 0;
+
+  // A language present in both lists would give the Select two items with the
+  // same value, and Radix renders every match — showing e.g. "EnglishEnglish".
+  const autoOnlyCaptions = autoCaptions.filter((lang) => !manualSubs.includes(lang));
+
+  /** Best existing caption track: prefer English, and manual over auto-generated. */
+  const preferredCaptionLang =
+    (manualSubs.includes("en") && "en") ||
+    manualSubs[0] ||
+    (autoCaptions.includes("en") && "en") ||
+    autoCaptions[0] ||
+    "en";
+
+  const startDownload = () => {
+    // Transcription costs money, so always confirm the estimate first.
+    if (transcribe) setConfirmOpen(true);
+    else handleDownload();
+  };
+
+  const confirmTranscribe = () => {
+    setConfirmOpen(false);
+    handleDownload();
+  };
+
+  /** Take YouTube's existing captions instead — free, instant, no API call. */
+  const useExistingCaptions = () => {
+    setConfirmOpen(false);
+    setTranscribe(false);
+    setDownloadSubs(true);
+    setSubLang(preferredCaptionLang);
+    handleDownload({
+      transcribe: false,
+      writeSubtitles: true,
+      subtitleLangs: preferredCaptionLang,
+    });
+  };
 
   const fetchInfo = async () => {
     if (!url.trim()) return;
     setError(null);
+    setDownloadError(null);
     setVideoInfo(null);
 
     setIsLoadingInfo(true);
@@ -226,9 +369,11 @@ export default function Home() {
     }
   };
 
-  const handleDownload = async () => {
+  const handleDownload = async (overrides: DownloadOverrides = {}) => {
     if (!url.trim()) return;
     setError(null);
+    setDownloadError(null);
+    setWarning(null);
     setIsDownloading(true);
     setDownloadProgress(0);
     setDownloadStatus("Starting download...");
@@ -243,10 +388,11 @@ export default function Home() {
         body: JSON.stringify({
           url: url.trim(),
           format,
-          writeSubtitles: downloadSubs,
-          subtitleLangs: subLang,
+          writeSubtitles: overrides.writeSubtitles ?? downloadSubs,
+          subtitleLangs: overrides.subtitleLangs ?? subLang,
           subFormatSrt,
           subFormatTxt,
+          transcribe: overrides.transcribe ?? (transcribe && Boolean(keyStatus?.hasKey)),
         }),
         signal: controller.signal,
       });
@@ -283,6 +429,15 @@ export default function Home() {
             setDownloadStatus(
               `Downloading fragment ${data.fragment_index}/${data.fragment_count}`
             );
+          } else if (data.type === "transcribe") {
+            setDownloadProgress(100);
+            const part = data.chunks > 1 ? ` (part ${data.chunk}/${data.chunks})` : "";
+            setDownloadStatus(
+              data.preview ? `Transcribing${part}: …${data.preview}` : `Transcribing${part}...`
+            );
+          } else if (data.type === "warning") {
+            // Subtitles and transcription can each fail in the same download.
+            setWarning((prev) => (prev ? `${prev} ${data.message}` : data.message));
           } else if (data.type === "done") {
             setDownloadProgress(100);
             setDownloadStatus("Saving files...");
@@ -296,13 +451,13 @@ export default function Home() {
       if (downloadResult && downloadResult.files.length > 0) {
         setCompletedDownload(downloadResult);
       } else {
-        throw new Error("Download failed — no files were produced.");
+        throw new Error("The download stopped before it finished. Please try again.");
       }
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === "AbortError") {
         // User cancelled
       } else {
-        setError(err instanceof Error ? err.message : "Download failed");
+        setDownloadError(err instanceof Error ? err.message : "Download failed");
       }
     } finally {
       downloadAbortRef.current = null;
@@ -320,6 +475,8 @@ export default function Home() {
     setUrl("");
     setVideoInfo(null);
     setError(null);
+    setDownloadError(null);
+    setWarning(null);
   };
 
   if (isDeployed === null) return null; // Loading
@@ -521,10 +678,10 @@ export default function Home() {
                                         ))}
                                       </SelectGroup>
                                     )}
-                                    {videoInfo.automatic_captions.length > 0 && (
+                                    {autoOnlyCaptions.length > 0 && (
                                       <SelectGroup>
                                         <SelectLabel>Auto-generated captions</SelectLabel>
-                                        {videoInfo.automatic_captions.map(lang => (
+                                        {autoOnlyCaptions.map(lang => (
                                           <SelectItem key={`auto-${lang}`} value={lang}>{langLabel(lang)}</SelectItem>
                                         ))}
                                       </SelectGroup>
@@ -558,6 +715,112 @@ export default function Home() {
                         )}
                       </div>
                     )}
+
+                    {/* Transcription */}
+                    <div className="space-y-3 pt-1 border-t border-border/40">
+                      <div className="flex items-center gap-2 pt-2">
+                        <Checkbox
+                          id="transcribe"
+                          checked={transcribe}
+                          onCheckedChange={(checked) => setTranscribe(checked === true)}
+                        />
+                        <Label htmlFor="transcribe" className="text-sm cursor-pointer font-normal">
+                          Transcribe to Markdown
+                        </Label>
+                        <span className="ml-auto text-[11px] text-muted-foreground/70 font-mono">
+                          gpt-transcribe
+                        </span>
+                      </div>
+
+                      {transcribe && (
+                        <div className="space-y-3 pl-6">
+                          {hasExistingCaptions && (
+                            <div className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2.5">
+                              <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                              <span>
+                                This video already has{" "}
+                                {manualSubs.length > 0 ? "subtitles" : "auto-generated captions"}
+                                {" "}on YouTube — downloading those is free and instant. You&apos;ll
+                                be asked to confirm before anything is billed.
+                              </span>
+                            </div>
+                          )}
+                          {keyStatus?.hasKey && !editingKey ? (
+                            <div className="flex flex-wrap items-center gap-2 text-sm">
+                              <Check className="h-3.5 w-3.5 text-green-600 dark:text-green-500 shrink-0" />
+                              <span className="text-muted-foreground">
+                                API key {keyStatus.maskedKey}
+                                {keyStatus.source === "env" && " (from OPENAI_API_KEY)"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setEditingKey(true)}
+                                className="text-xs underline underline-offset-2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                              >
+                                Change
+                              </button>
+                              {keyStatus.source === "file" && (
+                                <button
+                                  type="button"
+                                  onClick={removeApiKey}
+                                  className="text-xs underline underline-offset-2 text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <Label className="text-xs text-muted-foreground">OpenAI API key</Label>
+                              <div className="flex gap-2">
+                                <Input
+                                  type="password"
+                                  placeholder="sk-..."
+                                  value={apiKeyInput}
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  onChange={(e) => setApiKeyInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && !savingKey) saveApiKey();
+                                  }}
+                                  className="font-mono text-sm"
+                                />
+                                <Button
+                                  onClick={saveApiKey}
+                                  disabled={savingKey || !apiKeyInput.trim()}
+                                  variant="outline"
+                                  className="shrink-0 min-w-[70px]"
+                                >
+                                  {savingKey ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+
+                          {keyError && (
+                            <p role="alert" className="text-xs text-destructive">{keyError}</p>
+                          )}
+
+                          <div className="flex items-start gap-2 text-xs text-muted-foreground/80 bg-muted/40 rounded-lg p-2.5">
+                            <Lock className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                            <span>
+                              Your key is stored locally on this computer only
+                              {keyStatus?.configPath ? ` (${keyStatus.configPath})` : ""}, and is sent
+                              only to OpenAI when transcribing. It is never sent to this app&apos;s
+                              website or any other server.
+                            </span>
+                          </div>
+
+                          {estimatedCost > 0 && (
+                            <p className="text-xs text-muted-foreground/70">
+                              Estimated cost ~${estimatedCost.toFixed(2)} for{" "}
+                              {formatDuration(videoInfo.duration)} of audio, billed by OpenAI at $
+                              {TRANSCRIBE_USD_PER_MINUTE}/min.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </CardContent>
                 </Card>
               </div>
@@ -566,16 +829,42 @@ export default function Home() {
           </CardContent>
 
           <CardFooter className="flex flex-col gap-2.5 pt-0">
+            {downloadError && (
+              <div
+                role="alert"
+                className="flex w-full items-start gap-2 bg-destructive/10 text-destructive text-sm p-3 rounded-lg border border-destructive/20 animate-in fade-in duration-300"
+              >
+                <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+                <span>{downloadError}</span>
+              </div>
+            )}
+
+            {/* Non-fatal warning — the download itself still succeeded */}
+            {warning && (
+              <div className="flex w-full items-start gap-2 bg-amber-500/10 text-amber-700 dark:text-amber-400 text-sm p-3 rounded-lg border border-amber-500/20 animate-in fade-in slide-in-from-top-2 duration-300">
+                <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+                <span>{warning}</span>
+              </div>
+            )}
+
             {/* Download button */}
             {videoInfo && !isDownloading && !completedDownload && (
-              <Button
-                onClick={handleDownload}
-                className="w-full"
-                size="lg"
-              >
-                <Download className="h-4 w-4" />
-                Download
-              </Button>
+              <div className="w-full space-y-2">
+                <Button
+                  onClick={startDownload}
+                  className="w-full"
+                  size="lg"
+                  disabled={needsApiKey}
+                >
+                  <Download className="h-4 w-4" />
+                  {transcribe ? "Download & Transcribe" : "Download"}
+                </Button>
+                {needsApiKey && (
+                  <p className="text-xs text-center text-muted-foreground">
+                    Add your OpenAI API key above to transcribe, or uncheck it to just download.
+                  </p>
+                )}
+              </div>
             )}
 
             {/* Progress */}
@@ -653,6 +942,85 @@ export default function Home() {
           </CardFooter>
         </Card>
       </div>
+
+      {/* Cost confirmation — transcription is billed, so never start it silently */}
+      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {hasExistingCaptions
+                ? "This video already has captions"
+                : "Transcribe with OpenAI?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-3">
+                {hasExistingCaptions && (
+                  <p>
+                    YouTube already provides{" "}
+                    {manualSubs.length > 0 ? (
+                      <strong className="text-foreground font-medium">
+                        subtitles in {manualSubs.length} language
+                        {manualSubs.length === 1 ? "" : "s"}
+                      </strong>
+                    ) : (
+                      <strong className="text-foreground font-medium">
+                        auto-generated captions in {autoCaptions.length} language
+                        {autoCaptions.length === 1 ? "" : "s"}
+                      </strong>
+                    )}{" "}
+                    for this video. Downloading them is free and instant —{" "}
+                    <strong className="text-foreground font-medium">
+                      {langLabel(preferredCaptionLang)}
+                    </strong>{" "}
+                    will be saved as SRT and plain text.
+                  </p>
+                )}
+
+                <div className="rounded-lg border border-border/60 bg-muted/40 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Estimated cost</span>
+                    <span className="font-medium text-foreground tabular-nums">
+                      {formatCost(estimatedCost)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Audio length</span>
+                    <span className="tabular-nums">
+                      {videoInfo?.duration ? formatDuration(videoInfo.duration) : "unknown"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Rate</span>
+                    <span className="tabular-nums">${TRANSCRIBE_USD_PER_MINUTE}/min</span>
+                  </div>
+                </div>
+
+                <p className="text-xs">
+                  Billed by OpenAI to your own account. The estimate is based on the video&apos;s
+                  duration; the final charge comes from OpenAI.
+                </p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            {hasExistingCaptions && (
+              <AlertDialogAction asChild>
+                <Button variant="outline" onClick={confirmTranscribe}>
+                  Transcribe · {formatCost(estimatedCost)}
+                </Button>
+              </AlertDialogAction>
+            )}
+            <AlertDialogAction
+              onClick={hasExistingCaptions ? useExistingCaptions : confirmTranscribe}
+            >
+              {hasExistingCaptions
+                ? "Use free captions"
+                : `Transcribe · ${formatCost(estimatedCost)}`}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <div className="mt-5 mb-2 flex items-center gap-2 text-sm text-muted-foreground/70">
         <a

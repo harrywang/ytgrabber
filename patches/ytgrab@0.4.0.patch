@@ -1,0 +1,667 @@
+diff --git a/dist/downloader/hls.d.ts b/dist/downloader/hls.d.ts
+index ee598788182332a07aaab9e2fa3d2f72dc5a4bfb..c7936b7489b130735b4dc77bd698d93337b7afd7 100644
+--- a/dist/downloader/hls.d.ts
++++ b/dist/downloader/hls.d.ts
+@@ -1,12 +1,15 @@
+ /**
+  * HLS (M3U8) Downloader - ported from yt_dlp/downloader/hls.py
+  * Downloads HTTP Live Streaming content by fetching fragments.
+- * Uses mux.js for pure-JS TS→MP4 transmuxing (no FFmpeg required).
++ * Pure-JS TS→MP4 transmuxing; FFmpeg is only needed when audio is a separate track.
+  */
+ import { FileDownloader } from './common.js';
+ import type { InfoDict } from '../types.js';
+ export declare class HlsFD extends FileDownloader {
+     realDownload(filename: string, infoDict: InfoDict): Promise<boolean>;
++    private _fetchPlaylist;
++    /** A skipped fragment would leave a gap in the file, so retry and then fail. */
++    private _fetchFragment;
+     private _parseMediaPlaylist;
+ }
+ //# sourceMappingURL=hls.d.ts.map
+\ No newline at end of file
+diff --git a/dist/downloader/hls.js b/dist/downloader/hls.js
+index 55ed940558910f792832b405751bea5745aa9073..6476d17f2f0d1fb22c562456db91108d67202d0e 100644
+--- a/dist/downloader/hls.js
++++ b/dist/downloader/hls.js
+@@ -2,7 +2,7 @@
+ /**
+  * HLS (M3U8) Downloader - ported from yt_dlp/downloader/hls.py
+  * Downloads HTTP Live Streaming content by fetching fragments.
+- * Uses mux.js for pure-JS TS→MP4 transmuxing (no FFmpeg required).
++ * Pure-JS TS→MP4 transmuxing; FFmpeg is only needed when audio is a separate track.
+  */
+ var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+     if (k2 === undefined) k2 = k;
+@@ -39,64 +39,78 @@ var __importStar = (this && this.__importStar) || (function () {
+ })();
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.HlsFD = void 0;
++const node_child_process_1 = require("node:child_process");
+ const fs = __importStar(require("node:fs"));
++const node_util_1 = require("node:util");
+ const common_js_1 = require("./common.js");
+ const index_js_1 = require("../networking/index.js");
+ const mp4fix_js_1 = require("./mp4fix.js");
++const ffmpeg_js_1 = require("../postprocessor/ffmpeg.js");
++const execFileAsync = (0, node_util_1.promisify)(node_child_process_1.execFile);
++const MAX_FRAGMENT_ATTEMPTS = 3;
+ class HlsFD extends common_js_1.FileDownloader {
+     async realDownload(filename, infoDict) {
+         const manifestUrl = (infoDict.url || infoDict.manifest_url);
+         if (!manifestUrl)
+             throw new Error('No HLS manifest URL');
++        const audioUrl = infoDict.audio_url;
++        const headers = infoDict.http_headers ?? {};
++        const ffmpeg = audioUrl ? (0, ffmpeg_js_1.findFFmpeg)(this._ydl?.params?.ffmpegLocation) : null;
++        if (audioUrl && !ffmpeg) {
++            throw new Error('FFmpeg is required to merge the audio and video of this format');
++        }
+         this.ensureDir(filename);
+         this.reportDestination(filename);
+-        // Download manifest
+         this._log('Downloading HLS manifest');
+-        const manifestResp = await (0, index_js_1.makeRequest)(manifestUrl, {
+-            headers: infoDict.http_headers ?? {},
+-        });
+-        const manifest = manifestResp.text();
+-        // Parse fragments
+-        const fragments = this._parseMediaPlaylist(manifest, manifestUrl);
+-        if (fragments.length === 0) {
+-            throw new Error('No fragments found in HLS manifest');
+-        }
+-        this._log(`Downloading ${fragments.length} fragments`);
++        const video = await this._fetchPlaylist(manifestUrl, headers);
++        const audio = audioUrl ? await this._fetchPlaylist(audioUrl, headers) : [];
++        const total = video.length + audio.length;
++        this._log(`Downloading ${total} fragments`);
+         const startTime = Date.now();
+         let downloadedBytes = 0;
+-        const tsChunks = [];
+-        for (let i = 0; i < fragments.length; i++) {
+-            const frag = fragments[i];
+-            try {
+-                const resp = await (0, index_js_1.makeRequest)(frag.url, {
+-                    headers: {
+-                        ...infoDict.http_headers ?? {},
+-                        'Accept-Encoding': 'identity', // Don't compress binary TS segments
+-                    },
+-                    timeout: 60000,
+-                });
+-                if (resp.status >= 400) {
+-                    throw new Error(`HTTP ${resp.status} for fragment ${i + 1}`);
+-                }
+-                tsChunks.push(resp.body);
+-                downloadedBytes += resp.body.length;
++        let done = 0;
++        const fetchAll = async (urls, onData) => {
++            for (const url of urls) {
++                const data = await this._fetchFragment(url, headers, done + 1);
++                onData(data);
++                downloadedBytes += data.length;
++                done++;
+                 this._hookProgress({
+                     status: 'downloading',
+                     downloaded_bytes: downloadedBytes,
+-                    fragment_index: i + 1,
+-                    fragment_count: fragments.length,
++                    fragment_index: done,
++                    fragment_count: total,
+                     elapsed: (Date.now() - startTime) / 1000,
+                     speed: this.calcSpeed(startTime, Date.now(), downloadedBytes) ?? undefined,
+                 });
+             }
+-            catch (err) {
+-                this._log(`Fragment ${i + 1}/${fragments.length} failed: ${err.message}`);
+-                // For 403 errors, abort immediately (likely n-param issue)
+-                if (err.message.includes('403'))
+-                    throw err;
+-                // For other errors (network), continue
++        };
++        if (ffmpeg) {
++            const videoPart = `${filename}.video.part`;
++            const audioPart = `${filename}.audio.part`;
++            const mergedPart = `${filename}.part`;
++            try {
++                for (const [part, urls] of [[videoPart, video], [audioPart, audio]]) {
++                    fs.writeFileSync(part, '');
++                    await fetchAll(urls, data => fs.appendFileSync(part, data));
++                }
++                this._log('Merging audio and video');
++                await execFileAsync(ffmpeg, [
++                    '-y', '-v', 'error', '-i', videoPart, '-i', audioPart,
++                    '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
++                    '-movflags', '+faststart', '-f', 'mp4', mergedPart,
++                ]);
++                fs.renameSync(mergedPart, filename);
+             }
++            finally {
++                for (const part of [videoPart, audioPart, mergedPart])
++                    fs.rmSync(part, { force: true });
++            }
++            this.reportFinished(filename, fs.statSync(filename).size);
++            return true;
+         }
++        const tsChunks = [];
++        await fetchAll(video, data => tsChunks.push(data));
+         // Transmux TS→MP4 using toMp4 (pure JS, no FFmpeg)
+         const tsData = Buffer.concat(tsChunks);
+         if (filename.endsWith('.mp4')) {
+@@ -119,6 +133,39 @@ class HlsFD extends common_js_1.FileDownloader {
+         this.reportFinished(filename, downloadedBytes);
+         return true;
+     }
++    async _fetchPlaylist(url, headers) {
++        const resp = await (0, index_js_1.makeRequest)(url, { headers });
++        if (resp.status >= 400)
++            throw new Error(`HTTP Error ${resp.status}`);
++        const fragments = this._parseMediaPlaylist(resp.text(), url);
++        if (fragments.length === 0)
++            throw new Error('No fragments found in HLS manifest');
++        return fragments.map(f => f.url);
++    }
++    /** A skipped fragment would leave a gap in the file, so retry and then fail. */
++    async _fetchFragment(url, headers, index) {
++        for (let attempt = 1;; attempt++) {
++            let failure;
++            try {
++                const resp = await (0, index_js_1.makeRequest)(url, {
++                    headers: { ...headers, 'Accept-Encoding': 'identity' }, // Don't compress binary TS segments
++                    timeout: 60000,
++                });
++                if (resp.status < 400)
++                    return resp.body;
++                failure = `HTTP Error ${resp.status}`;
++                if (resp.status === 403)
++                    attempt = MAX_FRAGMENT_ATTEMPTS; // retrying won't help
++            }
++            catch (err) {
++                failure = err.message;
++            }
++            this._log(`Fragment ${index} failed: ${failure}`);
++            if (attempt >= MAX_FRAGMENT_ATTEMPTS)
++                throw new Error(failure);
++            await new Promise(resolve => setTimeout(resolve, 500 * attempt));
++        }
++    }
+     _parseMediaPlaylist(manifest, baseUrl) {
+         const fragments = [];
+         const lines = manifest.split('\n');
+diff --git a/dist/extractor/youtube.d.ts b/dist/extractor/youtube.d.ts
+index 5ca2e81458af19b1e9d07461f71ec93ba9c3a17a..8992e23444053ae66394632ab55d62219c9fdf18 100644
+--- a/dist/extractor/youtube.d.ts
++++ b/dist/extractor/youtube.d.ts
+@@ -12,6 +12,7 @@ export declare class YoutubeIE extends InfoExtractor {
+     private _defaultClients;
+     protected _realExtract(url: string, match: RegExpMatchArray): Promise<InfoDict>;
+     private _callApi;
++    private _extractVisitorData;
+     private _extractYtcfg;
+     private _extractInitialData;
+     private _extractInitialPlayerResponse;
+@@ -26,6 +27,8 @@ export declare class YoutubeIE extends InfoExtractor {
+     private _extractChapters;
+     private _extractChaptersFromEngagementPanel;
+     private _extractChaptersFromDescription;
++    /** YouTube's own explanation from any client that refused to serve the video. */
++    private _unplayableReason;
+     private _checkPlayability;
+     private _extractLiveStatus;
+     private _extractTitle;
+diff --git a/dist/extractor/youtube.js b/dist/extractor/youtube.js
+index 7dd30e5ef152e3f11e584cea2dd60500a7e5feb7..0eece36381126afc9dac688edab478733e85874c 100644
+--- a/dist/extractor/youtube.js
++++ b/dist/extractor/youtube.js
+@@ -44,6 +44,21 @@ const INNERTUBE_CLIENTS = {
+         INNERTUBE_CONTEXT_CLIENT_NAME: 56,
+         SUPPORTS_COOKIES: true,
+     },
++    visionos: {
++        INNERTUBE_CONTEXT: {
++            client: {
++                clientName: 'VISIONOS',
++                clientVersion: '1.02',
++                deviceMake: 'Apple',
++                deviceModel: 'RealityDevice17,1',
++                userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
++                osName: 'visionOS',
++                osVersion: '26.5.23O471',
++            },
++        },
++        INNERTUBE_CONTEXT_CLIENT_NAME: 101,
++        REQUIRE_JS_PLAYER: false,
++    },
+     android_vr: {
+         INNERTUBE_CONTEXT: {
+             client: {
+@@ -151,7 +166,7 @@ const SUBTITLE_FORMATS = ['json3', 'srv1', 'srv2', 'srv3', 'ttml', 'srt', 'vtt']
+ class YoutubeIE extends common_js_1.InfoExtractor {
+     IE_NAME = 'youtube';
+     _VALID_URL = /^(?:https?:\/\/)?(?:(?:www|m|music)\.)?(?:youtube\.com\/(?:watch\?.*?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([0-9A-Za-z_-]{11})/;
+-    _defaultClients = ['android_vr', 'web_safari'];
++    _defaultClients = ['visionos', 'web_safari'];
+     async _realExtract(url, match) {
+         const videoId = match[1];
+         // Step 1: Try to get initial data from webpage
+@@ -168,6 +183,9 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+         catch (err) {
+             this._warn(`Failed to download webpage: ${err.message}`, videoId);
+         }
++        // Without the page's visitor ID, YouTube answers many player API calls with
++        // "Sign in to confirm you're not a bot" and no stream URLs.
++        const visitorData = webpage ? this._extractVisitorData(webpage) : null;
+         // Extract player URL and signatureTimestamp for API calls
+         const earlyPlayerUrl = webpage ? (0, nsig_js_1.extractPlayerUrl)(webpage) : null;
+         let signatureTimestamp = null;
+@@ -191,7 +209,7 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+         if (playerResponse) {
+             playerResponses.push({ response: playerResponse, clientName: 'web' });
+         }
+-        for (const clientName of this._defaultClients) {
++        const queryClient = async (clientName) => {
+             try {
+                 const query = {
+                     videoId,
+@@ -204,7 +222,7 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+                         },
+                     },
+                 };
+-                const response = await this._callApi('player', videoId, clientName, query);
++                const response = await this._callApi('player', videoId, clientName, query, visitorData);
+                 if (response && typeof response === 'object') {
+                     playerResponses.push({ response: response, clientName });
+                 }
+@@ -212,6 +230,14 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+             catch (err) {
+                 this._warn(`${clientName} client failed: ${err.message}`, videoId);
+             }
++        };
++        for (const clientName of this._defaultClients)
++            await queryClient(clientName);
++        // The visionos client is the only one serving complete streams without a
++        // proof-of-origin token. android_vr gets cut off after ~1 MB on many videos,
++        // so it is only worth asking when visionos returned nothing.
++        if (!playerResponses.some(p => p.clientName === 'visionos' && p.response.streamingData)) {
++            await queryClient('android_vr');
+         }
+         if (playerResponses.length === 0) {
+             throw new index_js_2.ExtractorError(`Failed to extract player response for ${videoId}`);
+@@ -247,7 +273,8 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+         // Deduplicate formats
+         const seenFormatIds = new Set();
+         const uniqueFormats = allFormats.filter(f => {
+-            const key = `${f.format_id}-${f.height || 0}-${f.tbr || 0}-${f.url?.slice(0, 100)}`;
++            // Clients are queried in order of reliability, so keep the first HLS variant.
++            const key = f.format_id.startsWith('hls-') ? f.format_id : `${f.format_id}-${f.height || 0}-${f.tbr || 0}-${f.url?.slice(0, 100)}`;
+             if (seenFormatIds.has(key))
+                 return false;
+             seenFormatIds.add(key);
+@@ -311,11 +338,12 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+             chapters: chapters.length > 0 ? chapters : undefined,
+             live_status: liveStatus,
+             availability: videoDetails.availability,
++            unplayable_reason: this._unplayableReason(responses),
+         };
+         return result;
+     }
+     // --- InnerTube API ---
+-    async _callApi(endpoint, videoId, clientName, query) {
++    async _callApi(endpoint, videoId, clientName, query, visitorData = null) {
+         const client = INNERTUBE_CLIENTS[clientName];
+         if (!client) {
+             throw new index_js_2.ExtractorError(`Unknown client: ${clientName}`);
+@@ -325,6 +353,7 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+                 ...client.INNERTUBE_CONTEXT.client,
+                 hl: 'en',
+                 gl: 'US',
++                ...(visitorData ? { visitorData } : {}),
+             },
+         };
+         const data = {
+@@ -342,6 +371,7 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+             'X-YouTube-Client-Version': String(client.INNERTUBE_CONTEXT.client.clientVersion),
+             'Origin': `https://${host}`,
+             'Referer': `https://${host}/`,
++            ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+             ...this._httpHeaders,
+         };
+         this._log(`Fetching ${endpoint} via ${clientName} client`, videoId);
+@@ -357,6 +387,17 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+         return resp.json();
+     }
+     // --- Extraction from webpage ---
++    _extractVisitorData(webpage) {
++        const match = webpage.match(/"(?:VISITOR_DATA|visitorData)"\s*:\s*("(?:[^"\\]|\\.)*")/);
++        if (!match)
++            return null;
++        try {
++            return JSON.parse(match[1]) || null;
++        }
++        catch {
++            return null;
++        }
++    }
+     _extractYtcfg(webpage, videoId) {
+         const match = webpage.match(/ytcfg\.set\s*\(\s*(\{[\s\S]*?\})\s*\)\s*;/);
+         if (!match)
+@@ -643,47 +684,61 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+                 });
+                 const m3u8 = hlsResp.text();
+                 const lines = m3u8.split('\n');
+-                const seenResolutions = new Set();
++                // Some clients (e.g. visionos) serve audio as a separate rendition that
++                // has to be merged with the video; others mux it into the same segments.
++                const audioGroups = new Map();
++                for (const line of lines) {
++                    if (!line.startsWith('#EXT-X-MEDIA:') || !line.includes('TYPE=AUDIO'))
++                        continue;
++                    const group = line.match(/GROUP-ID="([^"]+)"/)?.[1];
++                    const uri = line.match(/URI="([^"]+)"/)?.[1];
++                    if (group && uri && (!audioGroups.has(group) || line.includes('DEFAULT=YES'))) {
++                        audioGroups.set(group, uri);
++                    }
++                }
++                // One variant per resolution: H.264 for compatibility, then highest bitrate.
++                const variants = new Map();
++                const isAvc = (f) => Boolean(f.vcodec?.startsWith('avc1'));
+                 for (let i = 0; i < lines.length; i++) {
+                     const line = lines[i].trim();
+-                    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+-                        const streamUrl = lines[i + 1]?.trim();
+-                        if (!streamUrl || streamUrl.startsWith('#'))
+-                            continue;
+-                        // Skip non-default audio tracks (dubbed audio)
+-                        if (line.includes('YT-EXT-AUDIO-CONTENT-ID'))
+-                            continue;
+-                        const bwMatch = line.match(/BANDWIDTH=(\d+)/);
+-                        const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/);
+-                        const codecsMatch = line.match(/CODECS="([^"]+)"/);
+-                        if (!resMatch)
+-                            continue;
+-                        const width = parseInt(resMatch[1]);
+-                        const height = parseInt(resMatch[2]);
+-                        const resKey = `${width}x${height}`;
+-                        // Only keep one stream per resolution (default audio track)
+-                        if (seenResolutions.has(resKey))
+-                            continue;
+-                        seenResolutions.add(resKey);
+-                        const bandwidth = bwMatch ? parseInt(bwMatch[1]) : 0;
+-                        const codecs = codecsMatch ? codecsMatch[1] : '';
+-                        const codecParts = codecs.split(',').map(c => c.trim());
+-                        const vcodec = codecParts.find(c => c.startsWith('avc1') || c.startsWith('vp9') || c.startsWith('av01')) || undefined;
+-                        const acodec = codecParts.find(c => c.startsWith('mp4a') || c.startsWith('opus')) || undefined;
+-                        formats.push({
+-                            format_id: `hls-${height}p`,
+-                            url: streamUrl,
+-                            ext: 'mp4',
+-                            width,
+-                            height,
+-                            tbr: Math.round(bandwidth / 1000),
+-                            vcodec: vcodec || undefined,
+-                            acodec: acodec || undefined,
+-                            protocol: 'm3u8_native',
+-                            format_note: `${height}p HLS`,
+-                        });
++                    if (!line.startsWith('#EXT-X-STREAM-INF:'))
++                        continue;
++                    const streamUrl = lines[i + 1]?.trim();
++                    if (!streamUrl || streamUrl.startsWith('#'))
++                        continue;
++                    // Skip non-default audio tracks (dubbed audio)
++                    if (line.includes('YT-EXT-AUDIO-CONTENT-ID'))
++                        continue;
++                    const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/);
++                    if (!resMatch)
++                        continue;
++                    const width = parseInt(resMatch[1]);
++                    const height = parseInt(resMatch[2]);
++                    const bandwidth = parseInt(line.match(/BANDWIDTH=(\d+)/)?.[1] ?? '0');
++                    const codecs = (line.match(/CODECS="([^"]+)"/)?.[1] ?? '').split(',').map(c => c.trim());
++                    const audioGroup = line.match(/AUDIO="([^"]+)"/)?.[1];
++                    const variant = {
++                        format_id: `hls-${height}p`,
++                        url: streamUrl,
++                        audio_url: audioGroup ? audioGroups.get(audioGroup) : undefined,
++                        ext: 'mp4',
++                        width,
++                        height,
++                        tbr: Math.round(bandwidth / 1000),
++                        vcodec: codecs.find(c => /^(avc1|vp0?9|av01)/.test(c)),
++                        acodec: codecs.find(c => /^(mp4a|opus)/.test(c)),
++                        protocol: 'm3u8_native',
++                        format_note: `${height}p HLS`,
++                    };
++                    const key = `${width}x${height}`;
++                    const current = variants.get(key);
++                    if (!current ||
++                        (isAvc(variant) && !isAvc(current)) ||
++                        (isAvc(variant) === isAvc(current) && (variant.tbr || 0) > (current.tbr || 0))) {
++                        variants.set(key, variant);
+                     }
+                 }
++                formats.push(...variants.values());
+             }
+             catch {
+                 // Fallback: keep raw manifest URL
+@@ -796,7 +851,7 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+                         continue;
+                     for (const fmt of ['vtt', 'srt']) {
+                         const transUrl = new URL(baseUrl);
+-                        transUrl.searchParams.set('fmt', fmt === 'srt' ? 'srv3' : fmt);
++                        transUrl.searchParams.set('fmt', fmt);
+                         transUrl.searchParams.set('tlang', tlCode);
+                         transUrl.searchParams.delete('exp');
+                         transUrl.searchParams.delete('xosf');
+@@ -926,6 +981,17 @@ class YoutubeIE extends common_js_1.InfoExtractor {
+         return chapters;
+     }
+     // --- Playability check ---
++    /** YouTube's own explanation from any client that refused to serve the video. */
++    _unplayableReason(playerResponses) {
++        for (const pr of playerResponses) {
++            const ps = pr.playabilityStatus;
++            const status = (0, index_js_2.strOrNone)(ps?.status);
++            const reason = (0, index_js_2.strOrNone)(ps?.reason);
++            if (status && status !== 'OK' && reason)
++                return reason;
++        }
++        return undefined;
++    }
+     _checkPlayability(playerResponses, videoId) {
+         for (const pr of playerResponses) {
+             const ps = pr.playabilityStatus;
+diff --git a/dist/postprocessor/ffmpeg.d.ts b/dist/postprocessor/ffmpeg.d.ts
+index 7d82a1c97cc2aa8e17a3f93cafb4eec6307e9cd1..f69d30203ecc27bcbcfc6ec718cde3ca9fd50174 100644
+--- a/dist/postprocessor/ffmpeg.d.ts
++++ b/dist/postprocessor/ffmpeg.d.ts
+@@ -5,6 +5,7 @@
+  */
+ import { PostProcessor } from './common.js';
+ import type { InfoDict } from '../types.js';
++export declare function findFFmpeg(customPath?: string): string | null;
+ export declare class FFmpegPostProcessor extends PostProcessor {
+     protected _ffmpegPath: string | null;
+     protected _ffprobePath: string | null;
+diff --git a/dist/postprocessor/ffmpeg.js b/dist/postprocessor/ffmpeg.js
+index 1c905127f0d8a92852e2a04619231b2637b379df..74ae5597412657a979b4580057edc2843df5bc91 100644
+--- a/dist/postprocessor/ffmpeg.js
++++ b/dist/postprocessor/ffmpeg.js
+@@ -39,6 +39,7 @@ var __importStar = (this && this.__importStar) || (function () {
+ })();
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.PostProcessor = exports.FFmpegMetadataPP = exports.FFmpegEmbedSubtitlePP = exports.FFmpegMergerPP = exports.FFmpegVideoConvertorPP = exports.FFmpegExtractAudioPP = exports.FFmpegPostProcessor = void 0;
++exports.findFFmpeg = findFFmpeg;
+ const node_child_process_1 = require("node:child_process");
+ const fs = __importStar(require("node:fs"));
+ const path = __importStar(require("node:path"));
+diff --git a/dist/types.d.ts b/dist/types.d.ts
+index 39341f5b08a8af33e0fc0c3b1086356e6bbd5ad8..94b0278cf59351cf531ae70be180897d4d2b4938 100644
+--- a/dist/types.d.ts
++++ b/dist/types.d.ts
+@@ -4,6 +4,8 @@ export interface VideoFormat {
+     ext: string;
+     url: string;
+     manifest_url?: string;
++    /** Separate HLS audio playlist to merge with `url` (needs FFmpeg). */
++    audio_url?: string;
+     protocol?: string;
+     width?: number;
+     height?: number;
+diff --git a/dist/ytgrab.d.ts b/dist/ytgrab.d.ts
+index 0b280cd94f03c290af64ad0b5842da6124b69dc8..6c4fb189efaee8acee8e738eefefda93864ff6d3 100644
+--- a/dist/ytgrab.d.ts
++++ b/dist/ytgrab.d.ts
+@@ -36,6 +36,8 @@ export declare class YtGrab {
+     private _selectFormat;
+     private _prepareFilename;
+     private _downloadSubtitles;
++    /** Return the first link that yields real subtitles rather than an error page. */
++    private _fetchSubtitle;
+     private _downloadThumbnail;
+     private _writeInfoJson;
+     private _printFormats;
+diff --git a/dist/ytgrab.js b/dist/ytgrab.js
+index 8f64b50b60cd12988d879ad9b7dca02d881efc4f..39f505e99c1ba37036406c9924aafddf26079fcb 100644
+--- a/dist/ytgrab.js
++++ b/dist/ytgrab.js
+@@ -167,8 +167,8 @@ class YtGrab {
+     }
+     async processInfo(info) {
+         if (!info.formats || info.formats.length === 0) {
+-            this.toScreen(`[ytgrab] ${info.id}: No formats available`);
+-            return;
++            const reason = info.unplayable_reason;
++            throw new index_js_2.ExtractorError(reason || 'YouTube returned no downloadable formats for this video');
+         }
+         // List formats if requested
+         if (this.params.listFormats) {
+@@ -216,6 +216,7 @@ class YtGrab {
+         const infoForDownload = {
+             ...info,
+             url: selectedFormat.url,
++            audio_url: selectedFormat.audio_url,
+             http_headers: selectedFormat.http_headers,
+         };
+         await downloader.realDownload(filename, infoForDownload);
+@@ -248,10 +249,16 @@ class YtGrab {
+         const available = formats.filter(f => f.url);
+         if (available.length === 0)
+             return null;
++        // Adaptive formats are video-only, so prefer ones that come with sound.
++        // Among equals prefer HLS: YouTube often refuses the direct muxed stream.
++        const isHls = (f) => (f.protocol?.startsWith('m3u8') ? 1 : 0);
++        const withSound = available.filter(f => f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none');
+         switch (formatSpec) {
+             case 'best':
+             case 'bestvideo+bestaudio':
+-                return available[available.length - 1]; // Already sorted
++                return ([...withSound]
++                    .sort((a, b) => (a.height || 0) - (b.height || 0) || isHls(a) - isHls(b))
++                    .pop() || available[available.length - 1]);
+             case 'worst':
+                 return available[0];
+             case 'bestaudio':
+@@ -274,9 +281,13 @@ class YtGrab {
+                 if (heightMatch) {
+                     const targetHeight = parseInt(heightMatch[1]);
+                     // Find closest format with video
+-                    const withVideo = available.filter(f => f.height && f.vcodec !== 'none');
++                    const withHeight = withSound.filter(f => f.height);
++                    const withVideo = withHeight.length > 0
++                        ? withHeight
++                        : available.filter(f => f.height && f.vcodec !== 'none');
+                     if (withVideo.length > 0) {
+-                        withVideo.sort((a, b) => Math.abs((a.height || 0) - targetHeight) - Math.abs((b.height || 0) - targetHeight));
++                        withVideo.sort((a, b) => Math.abs((a.height || 0) - targetHeight) - Math.abs((b.height || 0) - targetHeight) ||
++                            isHls(b) - isHls(a));
+                         return withVideo[0];
+                     }
+                 }
+@@ -331,44 +342,70 @@ class YtGrab {
+         }
+         const subtitleFiles = [];
+         for (const [lang, subs] of Object.entries(subsToDownload)) {
+-            // Find the preferred format
+-            const sub = subs.find(s => s.ext === format) || subs[0];
+-            if (!sub?.url)
++            // Each player client lists its own link to the same track, and some of them
++            // are dead, so keep every candidate in the preferred format.
++            const ext = (subs.find(s => s.ext === format) || subs[0])?.ext;
++            const candidates = subs.filter(s => s.ext === ext && s.url);
++            if (candidates.length === 0)
+                 continue;
+-            const subPath = filename.replace(/\.[^.]+$/, `.${lang}.${sub.ext}`);
+-            this.toScreen(`[info] Downloading subtitles: ${lang} (${sub.ext})`);
++            const subPath = filename.replace(/\.[^.]+$/, `.${lang}.${ext}`);
++            this.toScreen(`[info] Downloading subtitles: ${lang} (${ext})`);
+             try {
+                 const subDir = path.dirname(subPath);
+                 if (!fs.existsSync(subDir))
+                     fs.mkdirSync(subDir, { recursive: true });
+-                // Use got-scraping for subtitle downloads (handles TLS fingerprinting)
+-                let subContent = '';
++                const subContent = await this._fetchSubtitle(candidates.map(s => s.url));
++                fs.writeFileSync(subPath, subContent, 'utf-8');
++                subtitleFiles.push(subPath);
++            }
++            catch (err) {
++                this.reportWarning(`Failed to download ${lang} subtitles: ${err.message}`);
++            }
++        }
++        // Store for subtitle embedding post-processor
++        info.__subtitle_files = subtitleFiles;
++    }
++    /** Return the first link that yields real subtitles rather than an error page. */
++    async _fetchSubtitle(urls) {
++        let failure = 'no links available';
++        for (const url of urls) {
++            try {
++                let status;
++                let body;
+                 try {
++                    // got-scraping handles TLS fingerprinting
+                     const { gotScraping } = await import('got-scraping');
+-                    const subResp = await gotScraping({
+-                        url: sub.url,
++                    const resp = await gotScraping({
++                        url,
+                         headerGeneratorOptions: {
+                             browsers: [{ name: 'chrome', minVersion: 120 }],
+                             locales: ['en-US'],
+                             operatingSystems: ['windows'],
+                         },
+                     });
+-                    subContent = subResp.body;
++                    status = resp.statusCode;
++                    body = resp.body;
+                 }
+                 catch {
+                     // Fallback to Node.js HTTP
+-                    const resp = await (0, index_js_3.makeRequest)(sub.url);
+-                    subContent = resp.text();
++                    const resp = await (0, index_js_3.makeRequest)(url);
++                    status = resp.status;
++                    body = resp.text();
+                 }
+-                fs.writeFileSync(subPath, subContent, 'utf-8');
+-                subtitleFiles.push(subPath);
++                if (status >= 400)
++                    failure = `HTTP Error ${status}`;
++                else if (!body.trim())
++                    failure = 'YouTube returned an empty file';
++                else if (/^\s*<(!doctype )?html/i.test(body))
++                    failure = 'YouTube returned a web page';
++                else
++                    return body;
+             }
+             catch (err) {
+-                this.reportWarning(`Failed to download ${lang} subtitles: ${err.message}`);
++                failure = err.message;
+             }
+         }
+-        // Store for subtitle embedding post-processor
+-        info.__subtitle_files = subtitleFiles;
++        throw new Error(failure);
+     }
+     // --- Thumbnail download ---
+     async _downloadThumbnail(info, filename) {

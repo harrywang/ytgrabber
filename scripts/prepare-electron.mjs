@@ -138,9 +138,12 @@ if (existsSync(publicSrc)) {
   cpSync(publicSrc, publicDest, { recursive: true })
 }
 
-// Remove unnecessary large packages
+// Remove unnecessary large packages.
+// @ffmpeg-installer holds a ~35-70MB binary per platform. The packaged app gets
+// the right one in Resources/ffmpeg via electron/after-pack.mjs, and Next traces
+// only the build host's arch here — wrong for cross-arch builds either way.
 const pruneList = [
-  'typescript', '@img', 'sharp',
+  'typescript', '@img', 'sharp', '@ffmpeg-installer',
   '@next/swc-linux-x64-gnu', '@next/swc-linux-x64-musl',
   '@next/swc-linux-arm64-gnu', '@next/swc-linux-arm64-musl',
   '@next/swc-win32-x64-msvc', '@next/swc-win32-arm64-msvc',

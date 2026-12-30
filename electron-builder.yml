@@ -5,6 +5,9 @@ copyright: Copyright © 2026 Harry Wang
 directories:
   output: dist-electron
 
+# Copies the per-arch ffmpeg binary into Resources/ffmpeg/ before signing.
+afterPack: electron/after-pack.mjs
+
 files:
   - "electron/**/*"
   - "package.json"
@@ -26,6 +29,11 @@ mac:
   entitlements: electron/entitlements.mac.plist
   entitlementsInherit: electron/entitlements.mac.plist
   notarize: false
+  # Picks the certificate by fingerprint, since two can share a name.
+  sign: ./scripts/sign-mac.mjs
+  # Nested Mach-O binaries must be signed explicitly under hardened runtime.
+  binaries:
+    - Contents/Resources/ffmpeg/ffmpeg
   target:
     - target: dmg
       arch:
