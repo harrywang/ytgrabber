@@ -8,6 +8,7 @@
 import { cpSync, existsSync, mkdirSync, rmSync, readdirSync, lstatSync, readlinkSync, unlinkSync } from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { buildSync } from 'esbuild'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -197,5 +198,17 @@ if (existsSync(ytgrabVendorSrc)) {
   cpSync(ytgrabVendorSrc, ytgrabVendorDest, { recursive: true })
   console.log('  Copied ytgrab vendor files')
 }
+
+// Bundle the updater into one file: electron-builder.yml excludes node_modules.
+buildSync({
+  stdin: { contents: "module.exports = require('electron-updater')", resolveDir: ROOT },
+  outfile: path.join(ROOT, 'electron', 'vendor', 'electron-updater.cjs'),
+  bundle: true,
+  platform: 'node',
+  target: 'node22',
+  external: ['electron'],
+  logLevel: 'warning',
+})
+console.log('  Bundled electron-updater')
 
 console.log('Done! Standalone server prepared at electron/server/')

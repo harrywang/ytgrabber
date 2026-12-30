@@ -563,12 +563,12 @@ export default function Home() {
             {/* Video Info */}
             {videoInfo && (
               <div className="animate-in fade-in slide-in-from-bottom-3 duration-400">
-                <Card className="border-border/50 shadow-sm overflow-hidden">
+                <Card className="flex-row items-start gap-4 p-3 border-border/50 shadow-sm">
                   <a
                     href={`https://www.youtube.com/watch?v=${videoInfo.id}`}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="block relative aspect-video w-full group"
+                    className="block relative aspect-video w-44 shrink-0 overflow-hidden rounded-lg group"
                   >
                     <img
                       src={`https://img.youtube.com/vi/${videoInfo.id}/maxresdefault.jpg`}
@@ -576,14 +576,14 @@ export default function Home() {
                       className="w-full h-full object-cover"
                     />
                     <div className="absolute inset-0 bg-black/20 group-hover:bg-black/40 transition-colors flex items-center justify-center">
-                      <div className="w-16 h-16 rounded-full bg-black/70 group-hover:bg-red-600 transition-colors flex items-center justify-center">
-                        <svg className="w-7 h-7 text-white ml-1" fill="currentColor" viewBox="0 0 24 24">
+                      <div className="w-9 h-9 rounded-full bg-black/70 group-hover:bg-red-600 transition-colors flex items-center justify-center">
+                        <svg className="w-4 h-4 text-white ml-0.5" fill="currentColor" viewBox="0 0 24 24">
                           <path d="M8 5v14l11-7z" />
                         </svg>
                       </div>
                     </div>
                   </a>
-                  <CardContent className="p-5 space-y-3">
+                  <CardContent className="p-0 min-w-0 flex-1 space-y-2">
                     <h3 className="font-semibold text-base leading-snug">
                       {videoInfo.title}
                     </h3>
@@ -626,7 +626,7 @@ export default function Home() {
             {/* Download Options */}
             {videoInfo && (
               <div className="animate-in fade-in slide-in-from-bottom-3 duration-400 delay-100 fill-both">
-                <Card className="border-border/50 shadow-sm">
+                <Card className="py-0 border-border/50 shadow-sm">
                   <CardContent className="p-5 space-y-4">
                     <h3 className="text-sm font-semibold tracking-tight">Download Options</h3>
 
@@ -1051,6 +1051,7 @@ export default function Home() {
           >
             ytgrab
           </a>
+          {" "}· v{process.env.NEXT_PUBLIC_APP_VERSION}
         </span>
       </div>
     </div>

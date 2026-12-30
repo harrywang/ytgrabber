@@ -5,5 +5,5 @@ import nextTypescript from "eslint-config-next/typescript";
 export default defineConfig([
   ...nextCoreWebVitals,
   ...nextTypescript,
-  globalIgnores([".next/**", "electron/server/**", "dist-electron/**", "next-env.d.ts"]),
+  globalIgnores([".next/**", "electron/server/**", "electron/vendor/**", "dist-electron/**", "next-env.d.ts"]),
 ]);

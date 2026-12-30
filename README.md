@@ -51,11 +51,15 @@ Transcription failures are reported as a warning and never lose your download.
 Download the latest release from the [Releases](https://github.com/harrywang/ytgrabber/releases) page:
 
 - **macOS**: `YTGrabber-x.x.x.dmg` (Intel) or `YTGrabber-x.x.x-arm64.dmg` (Apple Silicon)
-- **Windows**: `YTGrabber-x.x.x.exe`
+- **Windows**: `YTGrabber-Setup-x.x.x.exe`
 
-### macOS: "Not Opened" warning
+### Updates
 
-Since the app is not notarized with Apple, macOS will show a warning the first time you open it. To fix this:
+From 0.1.6, YTGrabber checks for new versions when it opens, downloads them in the background and offers to restart. You can also use **Check for Updates…** in the YTGrabber menu (macOS) or Help menu (Windows). To update from 0.1.5 or earlier, download the new version once by hand.
+
+### macOS: "Not Opened" warning (0.1.5 and earlier)
+
+Versions before 0.1.6 are not notarized with Apple, so macOS shows a warning the first time you open it. To fix this:
 
 1. Open **System Settings → Privacy & Security**
 2. Scroll down to the Security section
@@ -120,7 +124,9 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-This builds macOS DMG (signed) and Windows exe, then creates a GitHub Release with the artifacts.
+The tag must match the version in `package.json`. This builds the macOS app (signed and notarized) and the Windows installer, then publishes them together. Installed apps update to it automatically.
+
+To try a build first, push a tag like `v0.1.6-rc.1`: it creates a draft release that only maintainers can see.
 
 ## Tech Stack
 

@@ -117,6 +117,22 @@ Adding a build target means adding the matching `@ffmpeg-installer` devDependenc
 share a name. Set `CSC_NAME` to a certificate's SHA-1 fingerprint to choose one. A machine
 without a certificate gets an ad-hoc arm64 build and an unsigned x64 build.
 
+### Auto-update
+
+`electron/updater.mjs` (main process only) uses electron-updater with GitHub releases.
+`prepare-electron.mjs` bundles it to `electron/vendor/`, because `electron-builder.yml`
+excludes `node_modules`. Background failures are only logged; manual checks and restarts
+always report the result.
+
+- macOS updates install from the **zip**, not the DMG, and need a signed app.
+- `latest-mac.yml` and `latest.yml` must be in the release. The workflow publishes all files
+  in one job, so apps never see a release missing their platform.
+- Notarization runs only when the `APPLE_*` variables are set, i.e. in the workflow, which
+  fails if the app isn't notarized.
+- To test locally, copy `electron-builder.yml`, switch `publish` to `provider: generic` with a
+  local `url` and change `appId`, then build two versions from it (`-c.extraMetadata.version=…`)
+  and serve the newer build's output.
+
 ### Deployed vs Local Mode
 
 `src/app/page.tsx` detects hostname: on non-localhost, renders a landing page directing users to download the desktop app. On localhost/127.0.0.1, renders the full download UI.

@@ -8,6 +8,12 @@ directories:
 # Copies the per-arch ffmpeg binary into Resources/ffmpeg/ before signing.
 afterPack: electron/after-pack.mjs
 
+# Where installed apps look for updates.
+publish:
+  provider: github
+  owner: harrywang
+  repo: ytgrabber
+
 files:
   - "electron/**/*"
   - "package.json"
@@ -28,7 +34,8 @@ mac:
   gatekeeperAssess: false
   entitlements: electron/entitlements.mac.plist
   entitlementsInherit: electron/entitlements.mac.plist
-  notarize: false
+  # Runs only when the APPLE_* variables are set (the release workflow); skipped otherwise.
+  notarize: true
   # Picks the certificate by fingerprint, since two can share a name.
   sign: ./scripts/sign-mac.mjs
   # Nested Mach-O binaries must be signed explicitly under hardened runtime.
@@ -36,6 +43,11 @@ mac:
     - Contents/Resources/ffmpeg/ffmpeg
   target:
     - target: dmg
+      arch:
+        - x64
+        - arm64
+    # Auto-update installs from the zip, not the DMG.
+    - target: zip
       arch:
         - x64
         - arm64
@@ -48,6 +60,8 @@ win:
         - x64
 
 nsis:
+  # No spaces: GitHub renames them, and latest.yml would then point to a missing file.
+  artifactName: ${productName}-Setup-${version}.${ext}
   oneClick: true
   perMachine: false
   allowToChangeInstallationDirectory: false

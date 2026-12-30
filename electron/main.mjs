@@ -1,8 +1,9 @@
-import { app, BrowserWindow, shell, dialog, utilityProcess } from 'electron'
+import { app, BrowserWindow, screen, shell, dialog, utilityProcess } from 'electron'
 import { createServer } from 'net'
 import { existsSync } from 'fs'
 import path from 'path'
 import http from 'http'
+import { installMenu, startUpdates } from './updater.mjs'
 
 const isPacked = app.isPackaged
 
@@ -103,18 +104,39 @@ async function startServer() {
   })
 }
 
+// The window opens compact, then grows when a video loads so that the Download
+// button and its errors stay visible. A size the user picked is left alone.
+function growToFitContent(window) {
+  let resizedByUser = false
+  window.on('will-resize', () => {
+    resizedByUser = true
+  })
+  window.webContents.on('preferred-size-changed', (_event, preferred) => {
+    if (resizedByUser || window.isMaximized() || window.isFullScreen()) return
+    const bounds = window.getBounds()
+    const extra = preferred.height - window.getContentBounds().height
+    if (extra <= 0) return
+    const { workArea } = screen.getDisplayMatching(bounds)
+    const height = Math.min(bounds.height + extra, workArea.height)
+    const y = Math.max(workArea.y, Math.min(bounds.y, workArea.y + workArea.height - height))
+    window.setBounds({ ...bounds, y, height })
+  })
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 800,
-    height: 900,
+    width: 720,
+    height: 520,
     minWidth: 600,
-    minHeight: 700,
+    minHeight: 480,
     title: 'YT Grabber',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      enablePreferredSizeMode: true,
     },
   })
+  growToFitContent(mainWindow)
 
   mainWindow.loadURL(`http://127.0.0.1:${activePort}`)
 
@@ -153,12 +175,14 @@ function showSplash() {
 }
 
 app.whenReady().then(async () => {
+  installMenu()
   const splash = showSplash()
 
   try {
     await startServer()
     splash.close()
     createWindow()
+    startUpdates({ getWindow: () => mainWindow, log })
   } catch (err) {
     splash.close()
     log(`Startup error: ${err.message}`)
